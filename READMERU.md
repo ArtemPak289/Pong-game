@@ -40,7 +40,7 @@
 ### Linux / macOS / WSL
 
 ```bash
-g++ pong.cpp -std=c++17 -O2 -Wall -Wextra -o pong
+g++ Pong.cpp -std=c++17 -O2 -Wall -Wextra -o pong
 ./pong
 ```
 
@@ -52,7 +52,7 @@ g++ pong.cpp -std=c++17 -O2 -Wall -Wextra -o pong
 
 ```
 .
-├── pong.cpp
+├── Pong.cpp
 └── README.md
 ```
 

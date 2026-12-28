@@ -1,264 +1,94 @@
+#include "court.hpp"
 #include <chrono>
+#include <csignal>
 #include <iostream>
-#include <sys/select.h>
+#include <string>
 #include <termios.h>
 #include <thread>
 #include <unistd.h>
 
-constexpr int FIELD_WIDTH = 80;
-constexpr int FIELD_HEIGHT = 24;
-constexpr int PADDLE_HEIGHT = 4;
-constexpr int WIN_SCORE = 15;
+static volatile std::sig_atomic_t interrupted = 0;
 
-class TerminalRawMode
-{
-public:
-    TerminalRawMode()
-    {
-        tcgetattr(STDIN_FILENO, &old_);
-        termios raw = old_;
+struct Terminal {
+    termios old{};
+    bool active = false;
+    Terminal() {
+        if (tcgetattr(STDIN_FILENO, &old) != 0) return;
+        termios raw = old;
         raw.c_lflag &= ~(ICANON | ECHO);
-        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+        raw.c_cc[VMIN] = raw.c_cc[VTIME] = 0;
+        active = tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
+        if (active) std::cout << "\033[2J\033[?25l";
     }
-
-    ~TerminalRawMode()
-    {
-        tcsetattr(STDIN_FILENO, TCSANOW, &old_);
-    }
-
-private:
-    termios old_{};
-};
-
-struct Vec2
-{
-    float x{0}, y{0};
-};
-
-struct Paddle
-{
-    int y = FIELD_HEIGHT / 2 - PADDLE_HEIGHT / 2;
-
-    void moveUp()
-    {
-        if (y > 0)
-            y--;
-    }
-
-    void moveDown()
-    {
-        if (y < FIELD_HEIGHT - PADDLE_HEIGHT)
-            y++;
+    ~Terminal() {
+        if (active) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &old);
+            std::cout << "\033[0m\033[?25h\n";
+        }
     }
 };
 
-struct Ball
-{
-    Vec2 pos{FIELD_WIDTH / 2.0f, FIELD_HEIGHT / 2.0f};
-    Vec2 vel{1.0f, 0.6f};
-
-    void reset(int dir)
-    {
-        pos = {FIELD_WIDTH / 2.0f, FIELD_HEIGHT / 2.0f};
-        vel = {1.0f * dir, 0.6f};
+void render(const Court& c, bool solo) {
+    std::string frame = "\033[H\033[1;96m  P1   " + std::to_string(c.home)
+        + "           \033[97mP O N G    /    RALLY " + std::to_string(c.rally)
+        + "          \033[95m" + (solo ? "CPU" : "P2") + "   " + std::to_string(c.away)
+        + "\033[0m\033[K\n";
+    std::string edge = "\033[90m+" + std::string(Court::width, '-') + "+\033[0m\n";
+    frame += edge;
+    for (int y=0; y<Court::height; ++y) {
+        frame += "\033[90m|";
+        for (int x=0; x<Court::width; ++x) {
+            if (x == std::round(c.x) && y == std::round(c.y)) frame += "\033[93m@";
+            else if (x == 1 && y >= c.left && y < c.left+Court::size) frame += "\033[96m#";
+            else if (x == Court::width-2 && y >= c.right && y < c.right+Court::size) frame += "\033[95m#";
+            else if (x == Court::width/2 && y%2) frame += "\033[90m:";
+            else frame += ' ';
+        }
+        frame += "\033[90m|\033[0m\n";
     }
-};
+    frame += edge;
+    if (c.finished()) {
+        frame += c.home == Court::goal ? "  P1 wins!" : solo ? "  CPU wins!" : "  P2 wins!";
+        frame += "   R rematch";
+    } else if (c.paused) frame += "  PAUSED   P resume";
+    else frame += solo ? "  W/S move    P pause" : "  W/S left    O/L right    P pause";
+    std::cout << frame << "    Q quit     First to 15\033[K" << std::flush;
+}
 
-class PongGame
-{
-public:
-    void run()
-    {
-        TerminalRawMode raw;
-        clearScreen();
-
-        using clock = std::chrono::steady_clock;
-        auto last = clock::now();
-
-        while (running_)
-        {
-            auto now = clock::now();
-            last = now;
-
-            handleInput();
-            update();
-            render();
-
-            if (score1_ >= WIN_SCORE || score2_ >= WIN_SCORE)
-            {
-                running_ = false;
+int main(int argc, char** argv) {
+    bool solo = argc > 1 && std::string(argv[1]) == "--solo";
+    std::signal(SIGINT, [](int){ interrupted = 1; });
+    Terminal terminal;
+    if (!terminal.active) {
+        std::cerr << "Run Pong in an interactive terminal.\n";
+        return 1;
+    }
+    Court c;
+    c.paused = true;
+    int ticks = 0;
+    render(c, solo);
+    while (!interrupted) {
+        auto start = std::chrono::steady_clock::now();
+        char keys[16];
+        auto count = read(STDIN_FILENO, keys, sizeof keys);
+        if (count < 0) break;
+        for (int i = 0; i < count; ++i) {
+            char k = keys[i];
+            if (k == 'q' || k == 'Q') return 0;
+            if (c.finished()) {
+                if (k == 'r') c = Court{};
+                continue;
             }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            if (k == 'p' || k == '\n' || k == ' ') c.paused = !c.paused;
+            if (c.paused) continue;
+            if (k == 'w' || k == 's') Court::move(c.left, k == 'w' ? -1 : 1);
+            if (!solo && (k == 'o' || k == 'l')) Court::move(c.right, k == 'o' ? -1 : 1);
         }
-
-        clearScreen();
-        std::cout << "Game Over!\n";
-        if (score1_ > score2_)
-            std::cout << "Player 1 wins!\n";
-        else
-            std::cout << "Player 2 wins!\n";
+        if (!c.paused && !c.finished()) {
+            if (solo && ++ticks % 6 == 0) c.computer();
+            c.step();
+            render(c, solo);
+        } else if (count > 0) render(c, solo);
+        std::this_thread::sleep_until(start + std::chrono::milliseconds(16));
     }
-
-private:
-    Paddle p1_;
-    Paddle p2_;
-    Ball ball_;
-
-    int score1_{0};
-    int score2_{0};
-    bool running_{true};
-    float speed_ = 0.5f;
-
-private:
-    static void clearScreen()
-    {
-        std::cout << "\033[2J\033[H";
-    }
-
-    void handleInput()
-    {
-        timeval tv{};
-        tv.tv_sec = 0;
-        tv.tv_usec = 0;
-
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(STDIN_FILENO, &fds);
-
-        int ready = select(STDIN_FILENO + 1, &fds, nullptr, nullptr, &tv);
-        if (ready <= 0)
-            return;
-
-        char ch;
-        if (read(STDIN_FILENO, &ch, 1) <= 0)
-            return;
-
-        switch (ch)
-        {
-        case 'w':
-            p1_.moveUp();
-            break;
-        case 's':
-            p1_.moveDown();
-            break;
-        case 'o':
-            p2_.moveUp();
-            break;
-        case 'l':
-            p2_.moveDown();
-            break;
-        case 'q':
-            running_ = false;
-            break;
-        default:
-            break;
-        }
-    }
-
-    void update()
-    {
-        ball_.pos.x += ball_.vel.x * speed_;
-        ball_.pos.y += ball_.vel.y * speed_;
-
-        if (ball_.pos.y <= 0 || ball_.pos.y >= FIELD_HEIGHT - 1)
-        {
-            ball_.vel.y = -ball_.vel.y;
-        }
-
-        if ((int)ball_.pos.x == 2)
-        {
-            if ((int)ball_.pos.y >= p1_.y &&
-                (int)ball_.pos.y < p1_.y + PADDLE_HEIGHT)
-            {
-                ball_.vel.x = -ball_.vel.x;
-                speed_ *= 1.05f;
-            }
-        }
-
-        if ((int)ball_.pos.x == FIELD_WIDTH - 3)
-        {
-            if ((int)ball_.pos.y >= p2_.y &&
-                (int)ball_.pos.y < p2_.y + PADDLE_HEIGHT)
-            {
-                ball_.vel.x = -ball_.vel.x;
-                speed_ *= 1.05f;
-            }
-        }
-
-        if (ball_.pos.x < 0)
-        {
-            score2_++;
-            speed_ = 1.0f;
-            ball_.reset(+1);
-        }
-
-        if (ball_.pos.x > FIELD_WIDTH - 1)
-        {
-            score1_++;
-            speed_ = 1.0f;
-            ball_.reset(-1);
-        }
-    }
-
-    void render()
-    {
-        clearScreen();
-
-        for (int i = 0; i < FIELD_WIDTH + 2; ++i)
-            std::cout << '#';
-        std::cout << '\n';
-
-        for (int y = 0; y < FIELD_HEIGHT; ++y)
-        {
-            std::cout << '#';
-
-            for (int x = 0; x < FIELD_WIDTH; ++x)
-            {
-                if (x == (int)ball_.pos.x && y == (int)ball_.pos.y)
-                {
-                    std::cout << 'O';
-                }
-                else if (x == 1 && y >= p1_.y && y < p1_.y + PADDLE_HEIGHT)
-                {
-                    std::cout << '|';
-                }
-                else if (x == FIELD_WIDTH - 2 &&
-                         y >= p2_.y && y < p2_.y + PADDLE_HEIGHT)
-                {
-                    std::cout << '|';
-                }
-                else if (x == FIELD_WIDTH / 2)
-                {
-                    std::cout << ':';
-                }
-                else
-                {
-                    std::cout << ' ';
-                }
-            }
-
-            std::cout << "#\n";
-        }
-
-        for (int i = 0; i < FIELD_WIDTH + 2; ++i)
-            std::cout << '#';
-        std::cout << '\n';
-
-        std::cout << "P1: " << score1_
-                  << "   P2: " << score2_ << "\n";
-        std::cout << "Controls: w/s and o/l | q = quit\n";
-    }
-};
-
-int main()
-{
-    std::cout << "Terminal Pong (macOS)\n";
-    std::cout << "Controls: w/s and o/l, q to quit\n";
-    std::cout << "Press Enter to start...\n";
-    std::cin.get();
-
-    PongGame game;
-    game.run();
-    return 0;
 }
